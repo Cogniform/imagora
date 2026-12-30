@@ -5,7 +5,7 @@ FastAPI 路由级 + 纯逻辑测试，**不调真实上游 API、不花钱**。�
 ## 本地常用命令（在项目根目录执行）
 
 ```powershell
-# 后端全量（572 用例）
+# 后端全量（590 用例）
 .\.venv\Scripts\python.exe -m pytest
 # 按模块筛选
 .\.venv\Scripts\python.exe -m pytest tests/test_core_config.py tests/test_server_helpers.py
@@ -23,7 +23,7 @@ cd frontend; npm test
 - **测试数字是 AGENTS 仪表盘数据源**：增/删测试用例必须同步 AGENTS「当前仪表盘」；数字意外变化（非新增导致）必须报告维护者
 - **别按变量名读断言**：`test_core_api.py` 里的 `calls["n"] == 3` 是**重试次数**计数器，与生成张数无关。看名字以为"多张已覆盖"过一次误判（CLI `--n` 的真覆盖在 `test_main_cli.py`，见 issue #34）
 
-## 文件索引（后端 pytest，共 572）——每个 test_*.py 测什么
+## 文件索引（后端 pytest，共 590）——每个 test_*.py 测什么
 
 | 文件 | 用例 | 覆盖 |
 | --- | --- | --- |
@@ -42,6 +42,7 @@ cd frontend; npm test
 | [`test_core_history_tail.py`](test_core_history_tail.py) | 3 | 账本尾部读的三条硬约束：7 字节块（几乎每个汉字都被切开）倒读结果与整份读一致、列表在凑够 `raw_limit` 时**不触碰文件更早的部分**（文件头放 `0xff` 非法字节，整份 `read_text` 会抛 `UnicodeDecodeError`，按块倒读则完全碰不到）、坏字节行只跳过自己 |
 | [`test_core_history.py`](test_core_history.py) | 18 | 历史读取 / 坏行容忍 / 筛选 / **搜索换行归一（CRLF 粘贴可命中）** / **聚合：失败只留最新（时间不算参数、任一参数不同不合并、inputAssetIds 参与判定、成功吸收更早的失败）＋成功一条都不合并（同参数连跑两次 = 两行，产出与历史一一对应）** / **分页（聚合后切片与 total、offset 越界、与搜索/状态一致）** / backfill（报告·补齐·幂等·跳过无法反查·坏行保留） 尾部按块倒读（块边界切开多字节字符要拼回去）/ **列表凑够上限即停**（文件开头放非法 UTF-8 也不会被读到）/ **逐行解码**：坏字节行只影响自己 |
 | [`test_core_canvas.py`](test_core_canvas.py) | 32 | 注册表（v2+v1 兼容）/ 内容去重 / import 边界 / kind 来源标签 / workflow 归一化与自愈 / recovery / submission / persist_submission_assets |
+| [`test_core_registry_lock.py`](test_core_registry_lock.py) | 18 | 注册表跨进程锁协议 v1（与 desk 的 store.js 逐字对齐）：获取/owner 字段/释放、deadline 超时 `RegistryBusy(code=EREGISTRYLOCK)`、过期 owner 接管、fresh 无 owner 不误删、过期半写接管、挪走 token 不同不删并恢复、release token 不匹配/TOCTOU 竞争新锁不误删、rename/replace 对 EPERM/EACCES/EBUSY 有界重试；**fail-closed**（17 类坏 JSON/顶层/结构/坏 entry × register/delete/backfill/upgrade 四写路径原文件字节不变、展示读不抛）；strict 合法 v2/v1/缺失；**同内容不同后缀去重返回已有真实 relPath/absPath**；唯一 tmp+fsync+失败清理；**3 个真实 Python 子进程并发 register 无丢条目**；**锁作用域确定性并发：rebuild 扫描期间并发 register 不丢条目（扫描+构造+写盘全在锁内）、delete 阻塞 unlink 期间并发重登记同内容不丢文件（unlink 移入锁内）** |
 | [`test_core_imageinfo.py`](test_core_imageinfo.py) | 19 | PNG/JPEG/GIF/WebP/BMP 头解析 / 垃圾与截断返回 None / **BMP 严格头校验（bfSize=文件大小、保留字段=0、像素偏移、DIB 头长度/宽高/平面/位深/压缩合法）拒绝伪 `BM<html>` 与各类畸形头；真实最小 BMP 夹具通过** |
 | [`test_core_migrate.py`](test_core_migrate.py) | 19 | 注册表 detect/升级/重建/回填/迁目录 / 工作流升级 / CLI 端到端 |
 | [`test_core_tasks.py`](test_core_tasks.py) | 11 | 任务状态机 / 并发上限 / 取消 / 快照 / TTL 清理 |
