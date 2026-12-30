@@ -91,10 +91,11 @@ def test_resolve_history_output_path_uses_work_root_for_relative_logs(
 def test_upload_ref_returns_metadata_and_persists():
     """上传参考图 -> 返回 id/path/url/name/size/ext/mime，文件落盘 REF_DIR"""
     from server import REF_DIR, upload_ref
+    from tests.image_bytes import PNG_1X1
 
     upload = UploadFile(
         filename="a.png",
-        file=BytesIO(b"fake-png-bytes"),
+        file=BytesIO(PNG_1X1),
         headers=Headers({"content-type": "image/png"}),
     )
     try:
@@ -102,7 +103,7 @@ def test_upload_ref_returns_metadata_and_persists():
         assert len(refs) == 1
         ref = refs[0]
         assert ref["name"] == "a.png"
-        assert ref["size"] == len(b"fake-png-bytes")
+        assert ref["size"] == len(PNG_1X1)
         assert ref["ext"] == "png"
         assert ref["mime"] == "image/png"
         assert ref["path"].startswith(REF_DIR)
@@ -118,8 +119,9 @@ def test_upload_ref_returns_metadata_and_persists():
 def test_delete_ref_removes_file_and_tolerates_missing():
     """删除已落盘参考图 -> ok 且文件消失；文件不存在 / 非法路径也不抛错"""
     from server import REF_DIR, delete_ref, upload_ref
+    from tests.image_bytes import jpeg_bytes
 
-    upload = UploadFile(filename="b.jpg", file=BytesIO(b"jpeg-bytes"))
+    upload = UploadFile(filename="b.jpg", file=BytesIO(jpeg_bytes(b"jpeg-bytes")))
     try:
         dest = upload_ref(images=[upload])["refs"][0]["path"]
         assert os.path.isfile(dest)

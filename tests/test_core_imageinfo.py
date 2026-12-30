@@ -2,7 +2,7 @@
 
 import struct
 
-from core.imageinfo import detect_format, image_dimensions
+from core.imageinfo import detect_format, detect_format_bytes, image_dimensions
 
 
 def _png(w=100, h=200):
@@ -20,14 +20,12 @@ def _gif(w=100, h=200):
 
 
 def _bmp(w=100, h=200):
-    return (
-        b"BM"
-        + b"\x00" * 8
-        + b"\x00\x00\x00\x00"
-        + b"\x28\x00\x00\x00"
-        + struct.pack("<ii", w, h)
-        + b"\x00" * 32
-    )
+    # 合法 24-bit BMP：保留字段为 0、bfSize=真实文件大小、bfOffBits 指向像素区
+    dib = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, 0, 0, 0, 0, 0)
+    pixels = b"\x00" * 4
+    off_bits = 14 + len(dib)
+    file_size = off_bits + len(pixels)
+    return b"BM" + struct.pack("<IHHI", file_size, 0, 0, off_bits) + dib + pixels
 
 
 def _jpeg(w=100, h=200):
@@ -194,3 +192,50 @@ def test_detect_format_short_file_returns_empty(tmp_path):
 
 def test_detect_format_missing_file_returns_empty(tmp_path):
     assert detect_format(str(tmp_path / "nope.gif")) == ""
+
+
+def test_detect_format_accepts_real_bmp_bytes():
+    data = _bmp(1, 1)
+    assert detect_format_bytes(data, total_size=len(data)) == "bmp"
+    assert detect_format_bytes(data) == "bmp"
+
+
+def test_detect_format_rejects_fake_bmp_prefix(tmp_path):
+    for fake in (
+        b"BM<html><script>alert(1)</script></html>",
+        b"BM" + b"\x00" * 60,
+    ):
+        assert detect_format_bytes(fake, total_size=len(fake)) == ""
+        assert detect_format(_write(tmp_path, "fake.bmp", fake)) == ""
+
+
+def test_detect_format_rejects_malformed_bmp_headers(tmp_path):
+    import struct as _struct
+
+    valid = bytearray(_bmp(10, 10))
+    assert detect_format_bytes(bytes(valid), total_size=len(valid)) == "bmp"
+
+    def mutated(offset: int, payload: bytes) -> bytes:
+        data = bytearray(valid)
+        data[offset : offset + len(payload)] = payload
+        return bytes(data)
+
+    bad_headers = {
+        "reserved1": mutated(6, _struct.pack("<H", 1)),
+        "reserved2": mutated(8, _struct.pack("<H", 1)),
+        "size_mismatch": mutated(2, _struct.pack("<I", len(valid) - 4)),
+        "offset_zero": mutated(10, _struct.pack("<I", 0)),
+        "offset_beyond": mutated(10, _struct.pack("<I", len(valid))),
+        "bad_dib_size": mutated(14, _struct.pack("<I", 41)),
+        "zero_width": mutated(18, _struct.pack("<i", 0)),
+        "bad_planes": mutated(26, _struct.pack("<H", 2)),
+        "bad_bpp": mutated(28, _struct.pack("<H", 7)),
+        "bad_compression": mutated(30, _struct.pack("<I", 99)),
+    }
+    for name, data in bad_headers.items():
+        assert detect_format_bytes(data, total_size=len(data)) == "", name
+        assert detect_format(_write(tmp_path, f"{name}.bmp", data)) == "", name
+
+    # 截断（bfSize 仍声称完整长度）也必须拒绝
+    truncated = bytes(valid[: len(valid) // 2])
+    assert detect_format(_write(tmp_path, "trunc.bmp", truncated)) == ""

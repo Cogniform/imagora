@@ -179,3 +179,67 @@ def asset_iso(isolate_user_data):
 def cost_iso(isolate_user_data):
     """成本/账本隔离（语义化命名，供成本与预算用例显式声明；实现同 autouse）。"""
     return isolate_user_data
+
+
+@pytest.fixture
+def asgi_request():
+    """直接驱动 FastAPI ASGI 应用（无需 httpx / 不启端口），返回响应三件套。
+
+    用于验证真实中间件链路（Host / Origin / 令牌）而不启动 uvicorn、不碰 7860。
+    headers 按小写存进 ASGI scope；返回值： .status / .headers(小写字典) / .body。
+    """
+    import asyncio
+    from types import SimpleNamespace
+
+    import server as srv
+
+    def call(method, path, headers=None, body=b"", client=("127.0.0.1", 12345)):
+        path_only, _, query = path.partition("?")
+        raw_headers = [
+            (str(k).lower().encode("latin-1"), str(v).encode("latin-1"))
+            for k, v in (headers or {}).items()
+        ]
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method.upper(),
+            "scheme": "http",
+            "path": path_only,
+            "raw_path": path_only.encode("utf-8"),
+            "query_string": query.encode("utf-8"),
+            "headers": raw_headers,
+            "client": client,
+            "server": ("127.0.0.1", 7860),
+            "root_path": "",
+        }
+        messages = []
+        body_sent = False
+
+        async def receive():
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            messages.append(message)
+
+        async def run():
+            await srv.app(scope, receive, send)
+
+        asyncio.run(run())
+        start = next(m for m in messages if m["type"] == "http.response.start")
+        resp_headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in start.get("headers", [])
+        }
+        resp_body = b"".join(
+            m.get("body", b"") for m in messages if m["type"] == "http.response.body"
+        )
+        return SimpleNamespace(
+            status=start["status"], headers=resp_headers, body=resp_body
+        )
+
+    return call

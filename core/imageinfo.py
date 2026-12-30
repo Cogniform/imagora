@@ -5,6 +5,7 @@
 无法解析（非图片 / 文件损坏 / 缺读权限）一律返回 None，调用方按可选字段处理。
 """
 
+import os
 import struct
 
 # JPEG SOF（帧开始）标记：SOF0-SOF15，排除 DHT(C4)/JPG(C8)/DAC(CC)
@@ -73,6 +74,66 @@ def _webp_dimensions(head: bytes) -> dict | None:
     return None
 
 
+_BMP_DIB_SIZES = frozenset({12, 40, 52, 56, 64, 108, 124})
+_FORMAT_SNIFF_BYTES = 138  # BMP 文件头 14 + 最大 DIB 头（BITMAPV5HEADER）124
+
+
+def _valid_bmp_header(head: bytes, total_size: int | None = None) -> bool:
+    """严格校验 BMP 文件头 + DIB 头，拒绝只在开头写 'BM' 的文本/伪图片。
+
+    校验：14 字节文件头（bfSize、两个保留字段必须为 0、bfOffBits）、DIB 头长度
+    合理且在文件内、像素偏移落在文件内、宽高/平面数/位深/压缩方式合法；
+    给了 total_size（读真实文件/上传完整字节）时要求 bfSize 与文件大小一致。
+    """
+    if len(head) < 26 or not head.startswith(b"BM"):
+        return False
+    bf_size, reserved1, reserved2, off_bits = struct.unpack_from("<IHHI", head, 2)
+    if reserved1 != 0 or reserved2 != 0:
+        return False
+    dib_size = struct.unpack_from("<I", head, 14)[0]
+    if dib_size not in _BMP_DIB_SIZES:
+        return False
+    header_end = 14 + dib_size
+    if len(head) < header_end or bf_size < header_end:
+        return False
+    if off_bits < header_end or off_bits >= bf_size:
+        return False
+    if total_size is not None and bf_size != total_size:
+        return False
+    if dib_size == 12:  # BITMAPCOREHEADER：uint16 宽高/平面/位深
+        width, height, planes, bpp = struct.unpack_from("<HHHH", head, 18)
+    else:  # BITMAPINFOHEADER 及扩展：int32 宽高 + uint16 平面/位深
+        width, height, planes, bpp = struct.unpack_from("<iiHH", head, 18)
+    if width <= 0 or height == 0 or planes != 1:
+        return False
+    if bpp not in (1, 4, 8, 16, 24, 32):
+        return False
+    if dib_size >= 40:
+        compression = struct.unpack_from("<I", head, 30)[0]
+        if compression not in (0, 1, 2, 3, 4, 5, 6, 11, 12, 13):
+            return False
+    return True
+
+
+def detect_format_bytes(head: bytes, total_size: int | None = None) -> str:
+    """按文件头字节判定格式，返回 'png' / 'jpeg' / 'gif' / 'webp' / 'bmp'；认不出返回 ''。
+
+    BMP 需要校验完整文件头 + DIB 头（至少 26 字节，按 DIB 长度最多 138 字节），
+    并可用 total_size（完整文件的字节数）核对 bfSize；其它格式只看魔数。
+    """
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "webp"
+    if head.startswith(b"BM"):
+        return "bmp" if _valid_bmp_header(head, total_size) else ""
+    return ""
+
+
 def detect_format(path: str) -> str:
     """只按文件头判定格式，返回 'png' / 'jpeg' / 'gif' / 'webp' / 'bmp'；认不出返回 ''。
 
@@ -86,20 +147,11 @@ def detect_format(path: str) -> str:
     """
     try:
         with open(path, "rb") as f:
-            head = f.read(12)
+            head = f.read(_FORMAT_SNIFF_BYTES)
+            total_size = os.fstat(f.fileno()).st_size
     except OSError:
         return ""
-    if head.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "png"
-    if head.startswith(b"\xff\xd8\xff"):
-        return "jpeg"
-    if head.startswith((b"GIF87a", b"GIF89a")):
-        return "gif"
-    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
-        return "webp"
-    if head.startswith(b"BM"):
-        return "bmp"
-    return ""
+    return detect_format_bytes(head, total_size=total_size)
 
 
 def image_dimensions(path: str) -> dict | None:

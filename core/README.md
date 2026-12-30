@@ -37,13 +37,14 @@ FastAPI 路由（`server.py`）与 CLI（`main.py`）共用的业务层。**不�
 - 改后必测：`tests/test_core_config_write.py`
 - 注意：写盘必须原子（`.bak` → 临时文件 → `fsync` → `os.replace`）——这是密钥文件，截断的 `.env` 会让服务起来后完全无法生图
 - 注意：**值为空 = 不修改**；清空密钥用注释掉而非删除（可手工恢复，因此不做「重置」按钮）
+- 注意：`update_env_text()` 拒绝键/值包含 `\r` / `\n` / `\0`（值里夹换行会注入额外环境变量行），抛 `ValueError`；`update_env_file` 在写盘前就失败（不留 `.bak`）
 
 ### [config_guard.py](config_guard.py)
-- 职责：写配置的访问防护（本机绑定 / Origin 白名单 / 进程内令牌）+ 覆盖键命名 + profile 名白名单
-- 关键导出：`CONFIG_TOKEN`、`guard_config_write()`、`token_response_header()`、`profile_env_names()`、`safe_profile_path()`
+- 职责：**全部 `/api/*` 的浏览器访问信任边界**（Host 只认回环；非安全方法 Origin 同源校验 + 拒 `Sec-Fetch-Site: cross-site`）+ `/api/config` 写操作（POST/PUT/PATCH/DELETE，含 DELETE 来源）的进程内令牌 + 覆盖键命名 + profile 名白名单
+- 关键导出：`CONFIG_TOKEN`、`guard_api_request()`、`guard_config_write()`、`host_allowed()`、`origin_allowed()`、`fetch_site_allowed()`、`token_response_header()`、`profile_env_names()`、`safe_profile_path()`
 - 被谁依赖：`server.py`（`ConfigGuardMiddleware` + 两个写路由）
-- 改后必测：`tests/test_server_config_write.py` + `tests/test_server_config_profile.py`（切来源 / 未注册来源被拒 / 覆盖键跟选中来源）
-- 注意：令牌**不落盘**（进程内随机，重启即失效）；`GET /api/config` 不校验令牌，只有写操作校验
+- 改后必测：`tests/test_server_config_write.py` + `tests/test_server_config_profile.py` + `tests/test_server_trust_guard.py`（ASGI 全链路：伪造 Host / 跨站 Origin / DELETE 绕过）
+- 注意：令牌**不落盘**（进程内随机，重启即失效）；`GET /api/config` 不校验令牌，但非安全方法（含 DELETE）必须过 Origin + 令牌；Host 校验覆盖所有 `/api/*`（pytest 下放行 `testserver` / `testclient`）
 - 注意：作用域仅「单人本机」；支持远程访问前必须重新设计安全层（见 [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) 4.3）
 
 ### [provider_store.py](provider_store.py)
@@ -125,9 +126,9 @@ FastAPI 路由（`server.py`）与 CLI（`main.py`）共用的业务层。**不�
 - 改后必测：无专项测试（纯展示，人工验证）
 
 ### [imageinfo.py](imageinfo.py)
-- 职责：图片头解析（PNG/JPEG/GIF/WebP/BMP 宽高/格式）
-- 关键导出：`image_dimensions()`
-- 被谁依赖：`registry.py`（登记时探测元数据）
+- 职责：图片头解析（PNG/JPEG/GIF/WebP/BMP 宽高/格式）；`detect_format*` 还做魔数校验（BMP 严格校验 14 字节文件头大小/保留字段/像素偏移 + DIB 头长度/宽高/平面/位深/压缩，不只认 `BM` 前缀）
+- 关键导出：`image_dimensions()`、`detect_format()`、`detect_format_bytes()`
+- 被谁依赖：`registry.py`（登记时探测元数据）、`server.py`（`/api/image` 与上传校验）
 - 改后必测：`tests/test_core_imageinfo.py`
 
 ### [clipboard.py](clipboard.py)
