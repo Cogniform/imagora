@@ -368,7 +368,12 @@ def test_migrate_one_shot_full_upgrade(tmp_path, monkeypatch):
         json.dumps(
             {
                 "schemaVersion": 2,
-                "images": {"abc123": {"relPath": ".canvas/canv_abc123.png"}},
+                "images": {
+                    "abc123": {
+                        "id": "abc123",
+                        "relPath": ".canvas/canv_abc123.png",
+                    }
+                },
             }
         ),
         encoding="utf-8",
@@ -417,7 +422,12 @@ def test_migrate_script_cli_output_root_end_to_end(tmp_path):
         json.dumps(
             {
                 "schemaVersion": 2,
-                "images": {"cli123": {"relPath": ".canvas/canv_cli123.png"}},
+                "images": {
+                    "cli123": {
+                        "id": "cli123",
+                        "relPath": ".canvas/canv_cli123.png",
+                    }
+                },
             }
         ),
         encoding="utf-8",

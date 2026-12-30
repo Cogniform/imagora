@@ -87,9 +87,12 @@ FastAPI 路由（`server.py`）与 CLI（`main.py`）共用的业务层。**不�
 
 ### [registry.py](registry.py)
 - 职责：资产注册表（`output/.assets`，v2 包装，内容 sha1 去重，kind=canvas/result/ref，永不自动清理）
-- 关键导出：`register_asset()`、`resolve_asset()`（可选预载 entries：批量解析一次读盘）、`delete_asset()`、`list_assets()`、`import_assets()`、`image_url()`、`safe_ref_path_allowlist()`、`migrate(apply, rebuild, backfill)`（迁移入口）
+- 关键导出：`register_asset()`、`resolve_asset()`（可选预载 entries：批量解析一次读盘）、`delete_asset()`、`list_assets()`、`import_assets()`、`image_url()`、`safe_ref_path_allowlist()`、`migrate(apply, rebuild, backfill)`（迁移入口）；锁/严格读/异常：`acquire_registry_lock()`、`release_registry_lock()`、`registry_write_lock()`、`registry_lock_dir()`、`load_registry_strict()`、`RegistryBusy`（code=EREGISTRYLOCK）、`RegistryCorruptError`（code=EREGISTRYCORRUPT）
 - 被谁依赖：`graphstore.py`、`server.py`（/api/canvas/*、/api/history）、`main.py`（CLI 旁路）、`scripts/migrate.py`、`core/canvas.py`（shim）
-- 改后必测：`tests/test_core_canvas.py` + `tests/test_core_migrate.py` + `tests/test_server_helpers.py`（history 注册表解析）
+- 改后必测：`tests/test_core_canvas.py` + `tests/test_core_migrate.py` + `tests/test_core_registry_lock.py` + `tests/test_server_helpers.py`（history 注册表解析）
+- 注意：**跨进程锁协议 v1 必须与 `dsh-imagora-desk` 的 `src/host/store.js` 逐字对齐**（锁目录 `<assetsDir>/registry.json.lock/`、owner.json 字段/TTL 10s/deadline 15s/退避 20–80ms/STALE_GRACE 2s、release 先 rename 到 `.release.<token>` 再校验；Python 侧 owner=`imagora-py`）；改任何步骤/常量必须两边同批改并跑两侧测试
+- 注意：**变更路径必须用 `load_registry_strict()`（fail-closed）**：坏 JSON/顶层非对象/v2 images 非对象/entry 非对象或缺少合法 id → 抛 `RegistryCorruptError`，原文件一字节不动；展示读 `load_registry()` 仍宽容（跳过坏 entry）。所有写盘路径必须走 `registry_write_lock()`（进程内 threading.Lock + 跨进程锁），锁内只读-合并-原子写，不在临界区做哈希/复制大文件（`register_asset` 锁外准备临时文件）；`delete_asset` 的 best-effort unlink 也在锁内；`rebuild_registry(apply=True)` 把扫描+条目构造+写盘整体放在锁内；`relocate_asset_dir` **仅限离线执行**（服务/插件停止时搬整个目录的迁移例外，见 ARCHITECTURE 5.5）
+- 注意：`registry.json` 与资产文件本体一律唯一临时名（pid+tid+随机）+ fsync + 对 EPERM/EACCES/EBUSY 有界重试 replace；失败清 tmp。禁止再用固定 `registry.json.tmp`
 - 注意：**改存储格式（schema/目录/字段语义）必须先 Handoff 确认**（硬边界）
 
 ### [graphstore.py](graphstore.py)

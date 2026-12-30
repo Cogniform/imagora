@@ -47,7 +47,7 @@ Imagora 是本地单机工具，运行时分三层，方向单一：
 | `core/` | 后端核心逻辑（见 2.2），全部无 HTTP 依赖的纯业务模块；**双件**：规则层 core/AGENTS.md + 文件索引 core/README.md |
 | `frontend/` | React SPA（见 2.3）；**双件**：frontend/AGENTS.md（规则）+ frontend/README.md（索引） |
 | `scripts/` | 独立运维脚本：`migrate.py`（存储一步到最新，默认只报告、`--apply` 才落盘备份校验）；**双件**：scripts/AGENTS.md + scripts/README.md |
-| `tests/` | 后端 pytest（572 用例）+ 前端 vitest（1108 用例），全部不调上游；**双件**：tests/AGENTS.md + tests/README.md（逐文件覆盖） |
+| `tests/` | 后端 pytest（590 用例）+ 前端 vitest（1108 用例），全部不调上游；**双件**：tests/AGENTS.md + tests/README.md（逐文件覆盖） |
 | `docs/` | 设计圣经 `ARCHITECTURE.md`（本文档）+ `prompt-import-format.md` / `ecom-prompt-import-format.md`（格式规范）；**双件**：docs/AGENTS.md + docs/README.md |
 | `assets/` | **文档配图**（只服务 markdown 渲染，不是应用资源）：`screenshots/` 放 README「界面一览」的界面截图；**双件**：assets/AGENTS.md + assets/README.md |
 | `_ui-audit/` | 开发期 UI 审计图（本机产物，git 忽略）：由 [scripts/capture.py](../scripts/capture.py) 生成，与门面配图 `assets/screenshots/` 不是一回事 |
@@ -279,7 +279,7 @@ React Flow v12（`@xyflow/react`）受控模式：`nodes` / `edges` 状态由 `C
   | 历史账本 | `core.history.backfill_output_asset_ids()` | 旧行缺 `outputAssetIds` 时按 output 文件内容 sha1 反查注册表补齐 |
 
   **执行顺序**（`--apply` 一步完成）：注册表 → 工作流 → 历史账本。
-  **安全语义**（三段共用）：默认只报告、`--apply` 才落盘；先整文件/整目录备份 `.bak-<时间戳>`；原子写（tmp+os.replace）；写后读回校验；幂等（重复执行结果不变）；**只改能可靠判别的东西**——注册表只动 relPath/包装/kind、历史只补能按内容反查命中注册表的行，文件缺失或注册表无该内容一律跳过并计数（不伪造）。dry-run 若存量还在 `.canvas/` 且注册表为 v1 会报 `pending-relocate` 提示先迁目录，避免误报 missing/noop。
+  **安全语义**（三段共用）：默认只报告、`--apply` 才落盘；先整文件/整目录备份 `.bak-<时间戳>`；原子写（唯一 tmp + fsync + 带重试 replace）；写后读回校验；幂等（重复执行结果不变）；**只改能可靠判别的东西**——注册表只动 relPath/包装/kind、历史只补能按内容反查命中注册表的行，文件缺失或注册表无该内容一律跳过并计数（不伪造）。dry-run 若存量还在 `.canvas/` 且注册表为 v1 会报 `pending-relocate` 提示先迁目录，避免误报 missing/noop。
 
   **用法**：
   - 查看状态（只报告）：`python scripts/migrate.py`
@@ -289,6 +289,9 @@ React Flow v12（`@xyflow/react`）受控模式：`nodes` / `edges` 状态由 `C
   - 指定 output 根：追加 `--output-root 路径`
 - **重建原理**：`rebuild_registry` 扫描 `.assets/` 下 `canv_<sha1[:12]>.<ext>` 文件——id/relPath/name 由文件名还原，size 实测、宽高/格式用 `imageinfo` 探测、createdAt 取文件 mtime；canvas 工作流按"编号"引用图片，编号不丢则老存档全部可恢复。**限制**：重建后条目 name 为系统名（原始上传名未单独持久化，无法还原）。
 - 资产注册表（代码层统称**资产 / ASSET_DIR / register_asset 系**，语义=全项目统一图库）：`output/.assets/registry.json`，v2 包装 `{ schemaVersion, images: { id: entry } }`（v1 裸 dict 兼容读取），id = 内容 sha1 前缀（同内容去重），v2 条目附可选宽高/格式与**可选来源标签** `kind`（canvas/result/ref）+`sourceKey`；均缺省可读、仅首次登记写入、同内容去重不覆盖来源；永不自动清理。**磁盘目录规范名 `.assets`（存量 `.canvas` 已由迁移一步迁入并备份 `.canvas-bak-<ts>`）**（工作流/提交快照只存 registryId、不存目录名，改名仅需搬文件 + 改注册表 relPath 前缀，迁移工具（`migrate.py --apply`）已内置该改名步骤）。解析入口单一收敛为 `resolve_asset(id)`。
+
+- **注册表跨进程锁协议 v1（与 dsh-imagora-desk 的 `store.js` 逐字对齐，Python 侧 `owner="imagora-py"`）**：锁目录 `<assetsDir>/registry.json.lock/`，`owner.json` 字段 `{v:1, owner, pid, token(32hex), acquiredAt, expiresAt}`；TTL=10000ms、获取 deadline=15000ms、退避 20–80ms 抖动、STALE_GRACE=2000ms。获取：`mkdir` 原子成功→写 owner；已存在读 owner：有效未过期或 fresh 缺失（<2s）退避；过期则 rename 到 `.stale.<myToken>`（EPERM/EACCES/EBUSY 有界重试），挪走 owner 有效且 token 等于观察到的过期 token 才删；token 不同不删并尽量恢复；无 owner 时仅当 staleDir mtime 年龄 ≥2s 才删，否则恢复/退避；deadline 到抛 `RegistryBusy`（`code=EREGISTRYLOCK`），绝不无锁写。释放：先 rename 到 `.release.<myToken>` 再读挪走 owner，token 匹配才递归删；不匹配/缺失不删并尽量恢复；不抛清理异常。`core/registry.py` 用 `registry_write_lock()`（进程内 `threading.Lock` + 跨进程锁）包裹 `save_registry`、`register_asset`、`delete_asset`（含 best-effort unlink，与 desk removeAsset 对齐，防并发重登记同 id 后被旧 delete 误删文件）、`upgrade_registry(apply)`、`rebuild_registry(apply)`（扫描+条目构造+备份+写盘整体在锁内，防并发 register 被旧快照覆盖）、`backfill_asset_meta(apply)`；`relocate_asset_dir` **仅限离线执行**（服务/插件停止时跑整个目录搬迁；目标目录的协议锁位置尚不存在），只做原子 registry 重写、不加 v1 锁。`register_asset` 锁外流式复制+sha1+元数据到唯一资产临时文件（fsync），锁内只 strict 读→去重合并→带重试 replace→原子写 registry；命中同内容不同后缀时返回已有 entry 的真实 relPath/absPath 并清理本次临时文件。
+- **fail-closed 严格读**：变更路径统一 `load_registry_strict()`——文件不存在→`{}`；JSON 损坏/顶层非对象/v2 images 非对象/无法识别结构/v2 images 或 v1 裸 dict 的 entry 非对象或缺合法 id → `RegistryCorruptError`（`code=EREGISTRYCORRUPT`），不写回不覆盖原文件；权限/IO 错误原样抛出。展示路径 `load_registry()`/`list_assets()`/`resolve_asset()` 保持宽容（跳过坏 entry，不抛）。`registry.json` 与资产本体都用 `<file>.<pid>.<tid>.<随机>.tmp` 唯一临时名 + fsync + 带重试 replace，失败清 tmp。
 
 #### 画布图片的注册入口（谁进 `.assets/`）
 
@@ -557,7 +560,7 @@ React Flow v12（`@xyflow/react`）受控模式：`nodes` / `edges` 状态由 `C
 
 ### 10.1 单元测试
 
-- 后端 pytest：**572 用例**（Windows 含 5 个专属测试，CI 必须 `windows-latest`；默认 tmp 路径的 WinError 5 历史坑已随目录重建恢复，见 AGENTS「活跃坑」）
+- 后端 pytest：**590 用例**（Windows 含 5 个专属测试，CI 必须 `windows-latest`；默认 tmp 路径的 WinError 5 历史坑已随目录重建恢复，见 AGENTS「活跃坑」）
 - 前端 vitest：**1108 用例**；`tsc --noEmit` + `vite build` 成功；`npm run lint` / `uv run ruff check .` 均零告警
 - 文档完整性：`python scripts/check_docs.py`（相对链接可解析 + AGENTS/tests-README/ARCHITECTURE/frontend-README 的测试计数与源码一致；改任何文档后必跑，见 [scripts/README.md](../scripts/README.md)）
 - **逐文件用例 / 覆盖范围 / 变更影响路由（完整表）见 [tests/README.md](../tests/README.md) 文件索引**
