@@ -279,6 +279,25 @@ def test_值非字符串被拒(env):
     assert ei.value.status_code == 400
 
 
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("apiKey", "sk-new\nACTIVE_PROFILE=evil"),
+        ("baseUrl", "https://mine.example\r\nACTIVE_PROFILE=evil"),
+        ("model", "m1\0evil"),
+        ("apiPath", "/v1/images\nACTIVE_PROFILE=evil"),
+    ],
+)
+def test_写入值含换行或NUL被拒且不落盘(env, field, bad_value):
+    before = env.read_text(encoding="utf-8")
+    with pytest.raises(HTTPException) as ei:
+        write_config({"profile": "wanwu", "changes": {field: bad_value}})
+    assert ei.value.status_code == 400
+    assert _detail(ei)["error"] == "invalid_value"
+    assert env.read_text(encoding="utf-8") == before
+    assert not (env.parent / ".env.bak").exists()
+
+
 # ------------------------------------------------------------ 写：mtime 冲突
 
 

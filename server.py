@@ -15,7 +15,7 @@ API:
   POST /api/generate                  文生图 / 图生图（multipart）
   POST /api/select-folder             弹出系统文件夹选择器
   POST /api/open-folder               资源管理器打开文件夹（置前）
-  GET  /api/image?path=               读取图片文件
+  GET  /api/image?path=               读取允许目录内的真实位图图片（防任意文件读取）
   POST /api/clipboard/image           把图片写进系统剪贴板（同步，返回即可粘贴）
   POST /api/canvas/upload             画布图片上传（复制进 output/.assets/）
   POST /api/canvas/import             输出目录导入画布（目录递归/单文件）
@@ -35,12 +35,15 @@ import itertools
 import json
 import mimetypes
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -56,6 +59,7 @@ from core import (
     cost,
     graphstore,
     history,
+    imageinfo,
     provider_store,
 )
 from core.api import format_error, generate_image, list_models
@@ -221,17 +225,22 @@ class NoCacheMiddleware(BaseHTTPMiddleware):
 
 
 class ConfigGuardMiddleware(BaseHTTPMiddleware):
-    """写配置的访问防护（见 core/config_guard.py）+ 令牌下发。
+    """浏览器访问信任边界（见 core/config_guard.py）+ 配置写令牌下发。
 
-    两层职责：
-    - 拦：只拦 /api/config 前缀。GET 只校验本机绑定（页面首屏要能加载），
-      POST 才校验 Origin 与令牌。失败一律 403 + error 码，不带任何配置内容。
+    三层职责：
+    - 拦 Host：所有 /api/* 都只接受本机回环 Host（挡 DNS rebinding）。
+    - 拦跨站写：所有 /api/* 的非安全方法校验 Origin 与 Sec-Fetch-Site；
+      /api/config 前缀再校验进程内令牌（GET 只校验本机绑定，页面首屏要能加载）。
+      失败一律 403 + error 码，不带任何配置内容。
     - 发：对 GET /api/config 的响应挂令牌头，供同源页面取用。
       放在中间件而不是路由里，是为了不改变 get_config 的签名——
       它被既有测试与调用方按 get_config(win) 直调。
     """
 
     async def dispatch(self, request, call_next):
+        denied = config_guard.guard_api_request(request)
+        if denied is not None:
+            return denied
         guarded = request.url.path.startswith(config_guard.GUARDED_PREFIX)
         if guarded:
             denied = config_guard.guard_config_write(request)
@@ -317,6 +326,241 @@ def resolve_history_asset_path(record: dict, entries: dict | None = None) -> str
     if out_path and os.path.isfile(out_path):
         return out_path
     return ""
+
+
+# ---------- 图片读取 / 上传的统一边界 ----------
+# 位图扩展名白名单 → 期望的魔数格式；格式 → 响应 MIME / 规范后缀。
+# 不接受 svg / html / json / 文本：`/api/image` 只能吐出真实位图。
+_IMAGE_EXT_FORMATS: dict[str, str] = {
+    ".png": "png",
+    ".jpg": "jpeg",
+    ".jpeg": "jpeg",
+    ".webp": "webp",
+    ".gif": "gif",
+    ".bmp": "bmp",
+}
+_IMAGE_FORMAT_MEDIA: dict[str, str] = {
+    "png": "image/png",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+    "bmp": "image/bmp",
+}
+_IMAGE_FORMAT_SUFFIX: dict[str, str] = {
+    "png": ".png",
+    "jpeg": ".jpg",
+    "webp": ".webp",
+    "gif": ".gif",
+    "bmp": ".bmp",
+}
+# 单张上传图片大小上限（防止把整个大文件读进内存）
+MAX_UPLOAD_IMAGE_BYTES = 50 * 1024 * 1024
+
+# 本进程生成任务用过的输出目录（结果可能先于账本落盘被轮询到，先放行）
+_TASK_OUTPUT_ROOTS: set[str] = set()
+_TASK_OUTPUT_ROOTS_LOCK = threading.Lock()
+# 账本 output 所在目录缓存：画布一轮会请求几十张图，不能每张都全量解析账本。
+# 键 = 账本文件 stat + 每个候选 output 文件的 stat；文件出现/消失/变化都会失效。
+_HISTORY_IMAGE_ROOTS_LOCK = threading.Lock()
+_HISTORY_IMAGE_ROOTS_CACHE: dict[str, Any] = {
+    "ledger_key": None,
+    "outputs": (),
+    "key": None,
+    "roots": (),
+}
+
+
+def _remember_output_root(path: str) -> None:
+    """登记一个已用于生成输出的目录（run_generation 调用，供 /api/image 放行）。"""
+    if not path:
+        return
+    try:
+        real = os.path.realpath(os.path.abspath(path))
+    except (OSError, ValueError):
+        return
+    with _TASK_OUTPUT_ROOTS_LOCK:
+        _TASK_OUTPUT_ROOTS.add(real)
+
+
+def _history_output_roots() -> set[str]:
+    """从账本 output 路径反推**可信**历史输出目录（兼容 Saved Pictures 等自定义目录）。
+
+    不是账本里写了个路径就放行：只有该 output 文件真实存在、是普通文件且通过图片
+    魔数校验，才把它的父目录纳入允许根。缓存键 = 账本 stat + 每个候选 output 的
+    stat(mtime_ns, size)——文件出现/消失/变化都会重算，假记录不能凭空扩大白名单。
+    """
+    ledger = str(history.HISTORY_FILE)
+    try:
+        st = os.stat(ledger)
+    except OSError:
+        return set()
+    ledger_key = (ledger, st.st_mtime_ns, st.st_size)
+    with _HISTORY_IMAGE_ROOTS_LOCK:
+        cached_ledger_key = _HISTORY_IMAGE_ROOTS_CACHE["ledger_key"]
+        cached_outputs = _HISTORY_IMAGE_ROOTS_CACHE["outputs"]
+    if cached_ledger_key == ledger_key and isinstance(cached_outputs, tuple):
+        outputs: tuple[str, ...] = cached_outputs
+    else:
+        found: set[str] = set()
+        for record in history.read_raw_history():
+            output = history.resolve_output_path(str(record.get("output") or ""))
+            if output:
+                found.add(output)
+        outputs = tuple(sorted(found))
+    file_sigs = tuple((path, _file_stat_sig(path)) for path in outputs)
+    key = (ledger_key, file_sigs)
+    with _HISTORY_IMAGE_ROOTS_LOCK:
+        if _HISTORY_IMAGE_ROOTS_CACHE["key"] == key:
+            return set(_HISTORY_IMAGE_ROOTS_CACHE["roots"])
+    roots: set[str] = set()
+    for path, sig in file_sigs:
+        if sig is None:
+            continue
+        if imageinfo.detect_format(path) in _IMAGE_FORMAT_MEDIA:
+            roots.add(os.path.dirname(path) or os.curdir)
+    with _HISTORY_IMAGE_ROOTS_LOCK:
+        _HISTORY_IMAGE_ROOTS_CACHE["ledger_key"] = ledger_key
+        _HISTORY_IMAGE_ROOTS_CACHE["outputs"] = outputs
+        _HISTORY_IMAGE_ROOTS_CACHE["key"] = key
+        _HISTORY_IMAGE_ROOTS_CACHE["roots"] = tuple(roots)
+    return roots
+
+
+def _file_stat_sig(path: str) -> tuple[int, int] | None:
+    """普通文件的 (mtime_ns, size) 签名；不存在/非普通文件返回 None。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _image_allowed_roots() -> list[str]:
+    """`/api/image` 可读目录集合（都已 realpath + normcase）。
+
+    覆盖正常预览的所有来源：output 根、.assets、.refs、显式/上次输出目录（如
+    Saved Pictures）、账本里记录过的历史输出目录、本进程任务生成目录。
+    """
+    roots: set[str] = {
+        os.path.abspath(config.DEFAULT_OUTPUT_DIR),
+        os.path.abspath(REF_DIR),
+        os.path.abspath(canvas.ASSET_DIR),
+    }
+    for loader in (load_default_output_dir, load_last_output_dir):
+        try:
+            found = loader()
+        except Exception:
+            found = None
+        if found:
+            roots.add(os.path.abspath(found))
+    with _TASK_OUTPUT_ROOTS_LOCK:
+        roots.update(_TASK_OUTPUT_ROOTS)
+    roots.update(_history_output_roots())
+    resolved: list[str] = []
+    for root in roots:
+        try:
+            resolved.append(os.path.normcase(os.path.realpath(root)))
+        except (OSError, ValueError):
+            continue
+    return resolved
+
+
+def _is_within_image_roots(real_path: str, roots: list[str]) -> bool:
+    """real_path 是否落在任一已 realpath 的允许根下（大小写不敏感，跨盘安全）。"""
+    target = os.path.normcase(real_path)
+    for root in roots:
+        if not root:
+            continue
+        try:
+            if os.path.commonpath([target, root]) == root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _read_image_upload(image: UploadFile) -> tuple[bytes, str, str]:
+    """校验并读取上传位图 → (bytes, 规范扩展名, MIME)。
+
+    三道校验：扩展名白名单 → 大小上限 → 文件头魔数（必须真是位图）。
+    任一不满足抛 HTTPException（400/413），不落盘、不登记。
+    """
+    filename = image.filename or "img"
+    ext = Path(filename).suffix.lower()
+    if ext not in _IMAGE_EXT_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "unsupported_media",
+                "reason": "仅支持 PNG/JPG/JPEG/WEBP/GIF/BMP 位图图片",
+            },
+        )
+    data = image.file.read(MAX_UPLOAD_IMAGE_BYTES + 1)
+    if len(data) > MAX_UPLOAD_IMAGE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail={
+                "error": "file_too_large",
+                "reason": (
+                    f"单张图片不能超过 {MAX_UPLOAD_IMAGE_BYTES // (1024 * 1024)} MB"
+                ),
+            },
+        )
+    fmt = imageinfo.detect_format_bytes(data, total_size=len(data))
+    if fmt not in _IMAGE_FORMAT_MEDIA:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_image",
+                "reason": "文件内容不是支持的位图图片",
+            },
+        )
+    return data, _IMAGE_FORMAT_SUFFIX[fmt], _IMAGE_FORMAT_MEDIA[fmt]
+
+
+def _cleanup_staged_uploads(staged: list[dict]) -> None:
+    """清理第一阶段暂存的所有临时文件（失败路径 / 结束路径共用，静默容忍缺失）。"""
+    for item in staged:
+        try:
+            os.unlink(str(item["path"]))
+        except OSError:
+            pass
+
+
+def _stage_image_uploads(images: list[UploadFile]) -> list[dict]:
+    """两阶段上传的第一阶段：全部校验并暂存到系统临时文件，再交给调用方提交。
+
+    任一图片校验失败（400/413）或暂存失败：清理本次已暂存的所有临时文件后原样
+    抛出，调用方不会写最终目录 / 登记 registry / 提交任务。成功返回按入参顺序的
+    `{path, suffix, mime, size}` 列表（prefix=imagora_upload_ 便于测试核查残留）。
+    """
+    staged: list[dict] = []
+    try:
+        for image in images:
+            data, suffix, media_type = _read_image_upload(image)
+            with tempfile.NamedTemporaryFile(
+                prefix="imagora_upload_", suffix=suffix, delete=False
+            ) as tmp:
+                staged.append(
+                    {
+                        "path": tmp.name,
+                        "suffix": suffix,
+                        "mime": media_type,
+                        "size": len(data),
+                    }
+                )
+                tmp.write(data)
+        return staged
+    except BaseException:
+        _cleanup_staged_uploads(staged)
+        raise
+
+
+def _has_env_unsafe_chars(value: str) -> bool:
+    """写入 .env 的值是否含换行/NUL（会注入额外行）。"""
+    return any(ch in value for ch in ("\r", "\n", "\0"))
 
 
 @app.get("/api/health/details")
@@ -557,6 +801,14 @@ def write_config(body: dict = Body(...)):
                 detail={"error": "invalid_value", "reason": f"{field} 必须是字符串"},
             )
         value = raw.strip()
+        if _has_env_unsafe_chars(value):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "invalid_value",
+                    "reason": f"{field} 不能包含换行或 NUL 字符",
+                },
+            )
         if value == "":
             continue  # 留空 = 不修改
         if field == "baseUrl" and not value.startswith(("http://", "https://")):
@@ -581,6 +833,10 @@ def write_config(body: dict = Body(...)):
 
     try:
         config_write.update_env_file(env_path, updates) if updates else None
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail={"error": "invalid_value", "reason": str(exc)}
+        ) from exc
     except OSError as exc:
         raise HTTPException(
             status_code=500, detail={"error": "write_failed", "reason": str(exc)}
@@ -669,6 +925,9 @@ def add_config_provider(body: dict = Body(...)):
        需要切换时前端传 activate=true，响应里 pending 会带上 "profile"。
     """
     payload = body if isinstance(body, dict) else {}
+    api_key = str(payload.get("apiKey") or "").strip()
+    if api_key and _has_env_unsafe_chars(api_key):
+        raise _reject("invalid_value", "API Key 不能包含换行或 NUL 字符")
     registered = dict(config._cfg.get("profiles") or {})
     try:
         name, profile, path = provider_store.add_provider(
@@ -679,11 +938,12 @@ def add_config_provider(body: dict = Body(...)):
     except OSError as exc:
         raise _reject("write_failed", str(exc), 500) from exc
 
-    api_key = str(payload.get("apiKey") or "").strip()
     if api_key:
         env_path = config_guard.safe_profile_path(config.WORK_ROOT, name)
         try:
             config_write.update_env_file(env_path, {_provider_key_name(name): api_key})
+        except ValueError as exc:
+            raise _reject("invalid_value", str(exc)) from exc
         except OSError as exc:
             raise _reject("write_failed", str(exc), 500) from exc
 
@@ -691,6 +951,8 @@ def add_config_provider(body: dict = Body(...)):
         env_path = config_guard.safe_profile_path(config.WORK_ROOT, name)
         try:
             config_write.update_env_file(env_path, {"ACTIVE_PROFILE": name})
+        except ValueError as exc:
+            raise _reject("invalid_value", str(exc)) from exc
         except OSError as exc:
             raise _reject("write_failed", str(exc), 500) from exc
 
@@ -1005,28 +1267,42 @@ def upload_ref(images: list[UploadFile] = File(default=[])):
 
     前端「添加进上传区时」即调用：大图不走 sessionStorage（5MB 配额），
     继承/生成只引用返回的 path，一次上传多处复用。
+
+    两阶段：先校验并把全部上传暂存到系统临时文件（任一失败即清理，不写 .refs）；
+    全部通过后才复制进 .refs，复制中途失败会删掉本次已写的文件。
     """
-    os.makedirs(REF_DIR, exist_ok=True)
+    staged = _stage_image_uploads(images)
+    created: list[str] = []
     refs = []
-    for image in images:
-        data = image.file.read()
-        ext = (Path(image.filename or "img").suffix or ".png").lower()
-        name = f"ref_{int(time.time())}_{next(_REF_SEQ):04d}{ext}"
-        dest = os.path.join(REF_DIR, name)
-        with open(dest, "wb") as f:
-            f.write(data)
-        refs.append(
-            {
-                "id": name,
-                "path": dest,
-                "url": canvas.image_url(dest),
-                "name": image.filename or name,
-                "size": len(data),
-                "ext": ext.lstrip("."),
-                "mime": image.content_type or "application/octet-stream",
-            }
-        )
-    return {"refs": refs}
+    try:
+        os.makedirs(REF_DIR, exist_ok=True)
+        for image, item in zip(images, staged):
+            suffix = str(item["suffix"])
+            name = f"ref_{int(time.time())}_{next(_REF_SEQ):04d}{suffix}"
+            dest = os.path.join(REF_DIR, name)
+            shutil.copyfile(str(item["path"]), dest)
+            created.append(dest)
+            refs.append(
+                {
+                    "id": name,
+                    "path": dest,
+                    "url": canvas.image_url(dest),
+                    "name": image.filename or name,
+                    "size": int(item["size"]),
+                    "ext": suffix.lstrip("."),
+                    "mime": str(item["mime"]),
+                }
+            )
+        return {"refs": refs}
+    except BaseException:
+        for path in created:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        raise
+    finally:
+        _cleanup_staged_uploads(staged)
 
 
 @app.post("/api/delete-ref")
@@ -1105,23 +1381,21 @@ def set_default_output_dir(
 
 @app.post("/api/canvas/upload")
 def canvas_upload(images: list[UploadFile] = File(default=[])):
-    """画布图片上传：复制进 output/.assets/ 并登记 registry（同内容去重）"""
+    """画布图片上传：复制进 output/.assets/ 并登记 registry（同内容去重）
+
+    两阶段：先全部校验并暂存到系统临时文件（任一失败不登记任何一张）；全部通过后
+    才逐个 register_asset，暂存文件在 finally 统一清理。
+    """
+    staged = _stage_image_uploads(images)
     entries = []
-    for image in images:
-        ext = (Path(image.filename or "img").suffix or ".png").lower()
-        with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
-            tmp.write(image.file.read())
-            tmp_path = tmp.name
-        try:
-            entry = canvas.register_asset(tmp_path, image.filename or "image")
+    try:
+        for image, item in zip(images, staged):
+            entry = canvas.register_asset(str(item["path"]), image.filename or "image")
             if entry:
                 entries.append(entry)
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-    return {"images": entries}
+        return {"images": entries}
+    finally:
+        _cleanup_staged_uploads(staged)
 
 
 @app.post("/api/canvas/import")
@@ -1410,6 +1684,10 @@ def run_generation(task: GenerationTask) -> None:
         results.append({"status": "error", "message": human})
         messages.append(f"失败 · {human}")
 
+    # 只有真正落盘成功后才登记该输出目录（失败不扩大 /api/image 的允许根）
+    if ok:
+        _remember_output_root(out_dir)
+
     total_cost = sum(r.get("cost", 0) for r in results if r.get("status") == "ok")
     ok_count = sum(1 for r in results if r.get("status") == "ok")
     messages.append(f"本次成功 {ok_count} 张 · 费用 {total_cost:.2f} 元")
@@ -1548,35 +1826,39 @@ def generate(
     # 预算闸门：超限且未确认（allow_over_budget）时 409，前端弹确认后带标记重提
     _budget_guard(size_cost(size), allow_over_budget)
 
-    # multipart 兜底文件：UploadFile 不能跨线程读取，必须在请求线程落临时文件
+    # multipart 兜底文件（两阶段）：先全部校验并暂存到系统临时文件，任一失败不注册、
+    # 不提交；全部通过后才 register_input_assets / submit。UploadFile 不能跨线程读取，
+    # 暂存路径作为 temp_bases 随任务进 TaskManager（终态清理）；本函数中途异常时兜底清理。
     temp_bases: list[str] = []
-    for image in images:
-        with tempfile.NamedTemporaryFile(
-            suffix=Path(image.filename or "img").suffix or ".png", delete=False
-        ) as tmp:
-            tmp.write(image.file.read())
-            temp_bases.append(tmp.name)
-
-    submission_id = graphstore.next_submission_id()
-    # 提交时即注册参考图进 .assets（此刻文件刚校验 / 刚落盘，必然存在），消除排队期间
-    # 文件被删导致 persist 时参考图静默漏记的窗口（曾实测 refs=5 全漏）；id 随任务进账本。
-    input_asset_ids = graphstore.register_input_assets(
-        submission_id, [*ref_bases, *temp_bases]
-    )
-
-    task = GenerationTask(
-        prompt=prompt,
-        size=size,
-        quality=quality,
-        output_dir=output_dir,
-        win=win,
-        ref_bases=ref_bases,
-        temp_bases=temp_bases,
-        mask_data_url=mask,
-        submission_id=submission_id,
-        input_asset_ids=input_asset_ids,
-    )
-    task_id = task_manager.submit(task)
+    try:
+        staged = _stage_image_uploads(images)
+        temp_bases = [str(item["path"]) for item in staged]
+        submission_id = graphstore.next_submission_id()
+        # 提交时即注册参考图进 .assets（此刻文件刚校验 / 刚落盘，必然存在），消除排队期间
+        # 文件被删导致 persist 时参考图静默漏记的窗口（曾实测 refs=5 全漏）；id 随任务进账本。
+        input_asset_ids = graphstore.register_input_assets(
+            submission_id, [*ref_bases, *temp_bases]
+        )
+        task = GenerationTask(
+            prompt=prompt,
+            size=size,
+            quality=quality,
+            output_dir=output_dir,
+            win=win,
+            ref_bases=ref_bases,
+            temp_bases=temp_bases,
+            mask_data_url=mask,
+            submission_id=submission_id,
+            input_asset_ids=input_asset_ids,
+        )
+        task_id = task_manager.submit(task)
+    except BaseException:
+        for tmp in temp_bases:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
     return {"taskId": task_id, "status": task.status}
 
 
@@ -1746,11 +2028,50 @@ def image_url(path: str) -> str:
 
 @app.get("/api/image")
 def get_image(path: str):
-    """读取生成的图片文件"""
+    """只读取允许目录内的真实位图图片（防任意文件读取 / 符号链接逃逸）。
+
+    四道校验：位图扩展名白名单 → realpath 落在允许根内（符号链接/`..` 逃逸在此被拒）
+    → 文件存在 → 文件头魔数必须是真实位图。响应只发 image/* + nosniff，
+    不允许 svg / html / json / 文本。
+    """
+    if not path:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_path", "reason": "缺少图片路径"},
+        )
     abs_path = os.path.abspath(path)
-    if not os.path.isfile(abs_path):
+    ext = Path(abs_path).suffix.lower()
+    if ext not in _IMAGE_EXT_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "unsupported_media", "reason": "仅允许读取位图图片"},
+        )
+    try:
+        real_path = os.path.realpath(abs_path)
+    except (OSError, ValueError):
+        real_path = abs_path
+    if not _is_within_image_roots(real_path, _image_allowed_roots()):
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "path_not_allowed", "reason": "图片路径不在允许目录内"},
+        )
+    if not os.path.isfile(real_path):
         return JSONResponse({"error": "文件不存在"}, status_code=404)
-    return FileResponse(abs_path)
+    fmt = imageinfo.detect_format(real_path)
+    media_type = _IMAGE_FORMAT_MEDIA.get(fmt)
+    if not media_type:
+        raise HTTPException(
+            status_code=415,
+            detail={
+                "error": "unsupported_media",
+                "reason": "文件内容不是支持的位图图片",
+            },
+        )
+    return FileResponse(
+        real_path,
+        media_type=media_type,
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
 
 
 @app.post("/api/clipboard/image")

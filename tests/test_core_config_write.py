@@ -135,6 +135,34 @@ def test_值里的等号与井号原样保留():
     assert "A=https://h/p?x=1#frag" in out
 
 
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "sk-new\nACTIVE_PROFILE=evil",
+        "sk-new\rACTIVE_PROFILE=evil",
+        "sk-new\0evil",
+    ],
+)
+def test_拒绝换行与NUL注入(bad_value):
+    with pytest.raises(ValueError):
+        update_env_text(SAMPLE, {"API_KEY_WANWU": bad_value})
+
+
+def test_拒绝非法键名():
+    for bad_key in ("", "A\nB", "A\rB", "A=B", "A\0B"):
+        with pytest.raises(ValueError):
+            update_env_text(SAMPLE, {bad_key: "x"})
+
+
+def test_update_env_file_拒绝注入时原文件不变且不留备份(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(SAMPLE, encoding="utf-8")
+    with pytest.raises(ValueError):
+        update_env_file(env_file, {"API_KEY_WANWU": "sk-new\nACTIVE_PROFILE=evil"})
+    assert env_file.read_text(encoding="utf-8") == SAMPLE
+    assert not (tmp_path / ".env.bak").exists()
+
+
 # ---------------------------------------------------------------- 注释掉（清空密钥）
 
 

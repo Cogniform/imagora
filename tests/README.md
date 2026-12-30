@@ -5,7 +5,7 @@ FastAPI 路由级 + 纯逻辑测试，**不调真实上游 API、不花钱**。�
 ## 本地常用命令（在项目根目录执行）
 
 ```powershell
-# 后端全量（535 用例）
+# 后端全量（572 用例）
 .\.venv\Scripts\python.exe -m pytest
 # 按模块筛选
 .\.venv\Scripts\python.exe -m pytest tests/test_core_config.py tests/test_server_helpers.py
@@ -23,7 +23,7 @@ cd frontend; npm test
 - **测试数字是 AGENTS 仪表盘数据源**：增/删测试用例必须同步 AGENTS「当前仪表盘」；数字意外变化（非新增导致）必须报告维护者
 - **别按变量名读断言**：`test_core_api.py` 里的 `calls["n"] == 3` 是**重试次数**计数器，与生成张数无关。看名字以为"多张已覆盖"过一次误判（CLI `--n` 的真覆盖在 `test_main_cli.py`，见 issue #34）
 
-## 文件索引（后端 pytest，共 535）——每个 test_*.py 测什么
+## 文件索引（后端 pytest，共 572）——每个 test_*.py 测什么
 
 | 文件 | 用例 | 覆盖 |
 | --- | --- | --- |
@@ -32,17 +32,17 @@ cd frontend; npm test
 | [`test_core_batch.py`](test_core_batch.py) | 10 | 配置读取 / 路径解析 / 模块过滤 / dry-run |
 | [`test_core_config.py`](test_core_config.py) | 26 | API Key 跟随 profile / profile 解析优先级与缺失回退 / 白名单校验 / RATIOS 表结构 / **配置来源视图（值 + 来自哪一层、.env 与系统环境变量区分、密钥不回传值）** / **`normalize_model_id` 只在当前 profile 内折叠连字符、不跨 profile 借名** |
 | [`test_core_config_override.py`](test_core_config_override.py) | 16 | `.env` 本机覆盖通道（`BASE_URL_` / `MODEL_` / `API_PATH_<PROFILE>`）：**未设环境变量时行为与没有覆盖时逐字相同**、覆盖只影响自己那一个键、只对当前 profile 生效、换 profile 后覆盖跟着换、空值视为未设置、来源标注区分 `.env` 与系统环境变量、删掉覆盖行后回到 config.json profile、非覆盖键没有环境变量名 |
-| [`test_core_config_write.py`](test_core_config_write.py) | 21 | `.env` 行级原地更新：注释/空行/键顺序原样保留、引号风格与缩进保留、CRLF 不混用、**留空 = 不修改**、注释掉幂等（清空密钥可手工恢复）、`.bak` 备份与原子写、写失败清理临时文件且原文件不受损 |
-| [`test_server_config_write.py`](test_server_config_write.py) | 30 | 写配置路由：三层防护纯函数（本机 / Origin 白名单 / 令牌比对 / profile 名挡路径穿越）、`GET /api/config` 不回传密钥值、写入保留注释、留空不修改、**写完当场生效不留 pending**、手工改文件仍如实报 pending、**mtime 不匹配 409 且磁盘不变**、清空密钥是注释而非删除、需要 confirm |
+| [`test_core_config_write.py`](test_core_config_write.py) | 26 | `.env` 行级原地更新：注释/空行/键顺序原样保留、引号风格与缩进保留、CRLF 不混用、**留空 = 不修改**、注释掉幂等（清空密钥可手工恢复）、`.bak` 备份与原子写、写失败清理临时文件且原文件不受损、**拒绝值/键含 `\r\n\0`（防换行注入额外环境变量行，失败不落盘不留备份）** |
+| [`test_server_config_write.py`](test_server_config_write.py) | 34 | 写配置路由：三层防护纯函数（本机 / Origin 白名单 / 令牌比对 / profile 名挡路径穿越）、`GET /api/config` 不回传密钥值、写入保留注释、留空不修改、**写完当场生效不留 pending**、手工改文件仍如实报 pending、**mtime 不匹配 409 且磁盘不变**、清空密钥是注释而非删除、需要 confirm、**各可编辑字段含换行/NUL → 400 且不落盘** |
 | [`test_server_config_profile.py`](test_server_config_profile.py) | 7 | 切 profile：写 `ACTIVE_PROFILE` 且注释与未改的键保留、未注册的 profile 被拒（400 且磁盘不变）、profile 非字符串被拒、切 profile 计入 pending、profile 与字段可同一次写入、`fileState` 下发注册名单、文件值与生效值不同时报 pending |
 | [`test_core_provider_store.py`](test_core_provider_store.py) | 67 | 本机来源层（`providers.local.json`）：**profile 名收紧到全小写**（会进 `.env` 键名与 URL）、地址必须 http(s) 且末尾斜杠自动去掉、协议预设（openai 带 `/v1` / ark 已含版本号 / custom 手填路径）、**地址与路径的版本段去重**（`/v1` 地址 + `/v1` 路径不再拼成 `/v1/v1`，只剥完全相同的版本段）、表单→profile 形状（8 档尺寸单价全 0、7 个比例、模型目录嵌入）、**profile 里绝不出现密钥**、读取宽容（缺失/坏 JSON/单条坏掉不牵连）、合并（**本机优先且重名告警**、不改入参）、落盘（重名拒绝含出厂重名、保留既有条目、`.bak` 备份、校验失败不落盘、UTF-8 不转义） |
-| [`test_server_config_providers.py`](test_server_config_providers.py) | 35 | 新增来源路由：写 `providers.local.json` + 密钥写 `.env`、**不动 config.json**、**密钥不进本机来源文件**、默认不切换（显式 `activate` 才写 `ACTIVE_PROFILE` 并计入 pending）、重名/坏名/坏地址 400、探测模型（传 url 与 key、无 key 时按 name 回落环境变量、坏地址 400、网络错误包成 `probe_failed`、**探测不写任何文件**）、两条路由继承 `/api/config` 三层防护 |
+| [`test_server_config_providers.py`](test_server_config_providers.py) | 36 | 新增来源路由：写 `providers.local.json` + 密钥写 `.env`、**不动 config.json**、**密钥不进本机来源文件**、默认不切换（显式 `activate` 才写 `ACTIVE_PROFILE` 并计入 pending）、重名/坏名/坏地址 400、**API Key 含换行在写任何文件前被拒**、探测模型（传 url 与 key、无 key 时按 name 回落环境变量、坏地址 400、网络错误包成 `probe_failed`、**探测不写任何文件**）、两条路由继承 `/api/config` 三层防护 |
 | [`test_core_cost.py`](test_core_cost.py) | 21 | 账本聚合（成功/失败计数、成功率、费用只算成功行、按天窗口与倒序、按尺寸/模式、坏行与脏类型容错、空账本）/ 今日花费 / 预估费用（已知/未知尺寸、非法张数）/ 预算规范化与读写（缺失/损坏/原子写无残留）/ 超预算判定（不限放行、单次上限、当日已花+预估、双限、remaining） |
 | [`test_core_logging.py`](test_core_logging.py) | 8 | 日志写入 / 并发串行 / 路径相对化 |
 | [`test_core_history_tail.py`](test_core_history_tail.py) | 3 | 账本尾部读的三条硬约束：7 字节块（几乎每个汉字都被切开）倒读结果与整份读一致、列表在凑够 `raw_limit` 时**不触碰文件更早的部分**（文件头放 `0xff` 非法字节，整份 `read_text` 会抛 `UnicodeDecodeError`，按块倒读则完全碰不到）、坏字节行只跳过自己 |
 | [`test_core_history.py`](test_core_history.py) | 18 | 历史读取 / 坏行容忍 / 筛选 / **搜索换行归一（CRLF 粘贴可命中）** / **聚合：失败只留最新（时间不算参数、任一参数不同不合并、inputAssetIds 参与判定、成功吸收更早的失败）＋成功一条都不合并（同参数连跑两次 = 两行，产出与历史一一对应）** / **分页（聚合后切片与 total、offset 越界、与搜索/状态一致）** / backfill（报告·补齐·幂等·跳过无法反查·坏行保留） 尾部按块倒读（块边界切开多字节字符要拼回去）/ **列表凑够上限即停**（文件开头放非法 UTF-8 也不会被读到）/ **逐行解码**：坏字节行只影响自己 |
 | [`test_core_canvas.py`](test_core_canvas.py) | 32 | 注册表（v2+v1 兼容）/ 内容去重 / import 边界 / kind 来源标签 / workflow 归一化与自愈 / recovery / submission / persist_submission_assets |
-| [`test_core_imageinfo.py`](test_core_imageinfo.py) | 16 | PNG/JPEG/GIF/WebP/BMP 头解析 / 垃圾与截断返回 None |
+| [`test_core_imageinfo.py`](test_core_imageinfo.py) | 19 | PNG/JPEG/GIF/WebP/BMP 头解析 / 垃圾与截断返回 None / **BMP 严格头校验（bfSize=文件大小、保留字段=0、像素偏移、DIB 头长度/宽高/平面/位深/压缩合法）拒绝伪 `BM<html>` 与各类畸形头；真实最小 BMP 夹具通过** |
 | [`test_core_migrate.py`](test_core_migrate.py) | 19 | 注册表 detect/升级/重建/回填/迁目录 / 工作流升级 / CLI 端到端 |
 | [`test_core_tasks.py`](test_core_tasks.py) | 11 | 任务状态机 / 并发上限 / 取消 / 快照 / TTL 清理 |
 | [`test_core_pathtrust.py`](test_core_pathtrust.py) | 2 | 路径白名单（match_roots 双根/单根/跨盘） |
@@ -52,6 +52,9 @@ cd frontend; npm test
 | [`test_server_canvas.py`](test_server_canvas.py) | 18 | canvas 路由 / workflow 往返（v2）/ missing 收集 / ref_paths 放行 |
 | [`test_server_tasks.py`](test_server_tasks.py) | 10 | generate 提交即返回 / multipart 临时文件清理 + temp 参考图注册账本 / **参考图提交时注册（源文件删后账本仍完整）** / 保存消息为绝对路径 / 路径校验 / 任务路由 |
 | [`test_server_generate_mask.py`](test_server_generate_mask.py) | 7 | 蒙版重绘链路：`/api/generate` 收 `mask` Form（空白视为未传、去掉首尾空白）并进 `GenerationTask` / `run_generation` 把 mask 转交 `generate_image` 且**强制走图生图**（无参考图时 `images=[]` 交给 core 报错、不静默跳过、消息记「蒙版重绘 · 无参考图」）/ 无 mask 时行为逐字不变 |
+| [`test_server_image_guard.py`](test_server_image_guard.py) | 10 | `/api/image` 读取边界（ASGI 全链路）：**`.env`/`config.json`/系统 hosts 被拒**、伪装成 `.png` 的 HTML 被魔数拒（415）、svg/html 扩展名被拒；正常 output/assets 图仍 200、历史遗留 `.png` 装 JPEG 按魔数发 `image/jpeg`；上次输出目录与账本记录过的历史输出目录仍可读；`..` 路径穿越与符号链接逃逸 403；响应 `nosniff` + 仅 `image/*`；**假账本（output 不存在/非图片）不放行、真实图片记录才纳入且缓存随文件 stat 变化失效；输出目录仅在生成落盘成功后登记（失败不信任）；BMP 伪头 415 / 真实最小 BMP 200** |
+| [`test_server_trust_guard.py`](test_server_trust_guard.py) | 5 | 统一 `/api/*` 浏览器信任边界（ASGI 全链路）：**伪造 Host 的 GET/POST/DELETE 全部 403**、跨站 Origin / `Sec-Fetch-Site: cross-site` / 端口不一致 / 畸形 Origin 的 POST 被拒、**DELETE `/api/config/providers` 补齐 Origin+令牌校验（不再被 `method != POST` 绕过）**、同源 GET/POST 通过、`GET /api/config` 仍下发令牌、pytest 下 `testserver` 放行、Host/Origin 解析边界 |
+| [`test_server_upload_guard.py`](test_server_upload_guard.py) | 9 | 上传边界：`/api/upload-ref`、`/api/canvas/upload`、`/api/generate` multipart `images` 拒绝 `.html/.svg/.exe` 与伪装图片（扩展名+魔数）、超上限 413 且不落盘、真实 PNG/JPEG/BMP 通过并按魔数规范化后缀；**三条路由多文件两阶段原子性（[valid,invalid]/[valid,over_limit] 不落 .refs、不动 registry/.assets、%TEMP% 无暂存残留；[valid,valid] 正常；generate 注册/提交异常清理暂存）**；伪 BMP 上传被拒 |
 | [`test_server_cost.py`](test_server_cost.py) | 15 | /api/history/stats 聚合与 days 窗口、空账本 / 预算读写（默认不限、落盘回读）/ /api/budget/check 预检（按张数、按 items、单次上限边界）/ /api/generate 预算闸门（超限 409 → 确认后放行、不限不拦）/ /api/generate/batch（合法提交 + 空提示词/坏参考图逐条跳过、空 items 400、全非法不提交、超预算未确认不提交、确认后提交） |
 | [`test_main_process.py`](test_main_process.py) | 4 | 端口探测 / 祖先链回溯（Windows） |
 | [`test_main_cli.py`](test_main_cli.py) | 31 | CLI gen 子命令全链路（校验/输出解析/文生图+图生图+多参考/失败/--no-asset/比例档位）/ **`--n` 逐张请求（每次 `n=1`、各存各的账、部分失败保留已成功、默认单张行为不变）** / config 输出 |
@@ -132,7 +135,8 @@ cd frontend; npm test
 
 - 改 `core/registry.py` / `graphstore.py` → `test_core_canvas.py` + `test_core_migrate.py` + 相关 server 测试
 - 改 `core/config.py` → `test_core_config.py` + `test_core_config_override.py`（新增 profile 键必须同步白名单测试；改本机覆盖通道必跑回退测试）
-- 改 `core/config_write.py` / `core/config_guard.py` / 配置写入路由 → `test_core_config_write.py` + `test_server_config_write.py`
+- 改 `core/config_write.py` / `core/config_guard.py` / 配置写入路由 → `test_core_config_write.py` + `test_server_config_write.py` + `test_server_trust_guard.py`
+- 改 `/api/image` / 上传接口边界 → `test_server_image_guard.py` + `test_server_upload_guard.py`
 - 改 `core/provider_store.py` / 新增来源路由 → `test_core_provider_store.py` + `test_server_config_providers.py`（**校验失败必须不落盘**，密钥分层不许破）
 - 改 `core/cost.py` → `test_core_cost.py` + `test_server_cost.py`（统计口径变化必须同步 ARCHITECTURE 7.1 的 /api/history/stats 说明）
 - 改前端 `cost.ts` / `rerun.ts` → 同名 `*.test.ts`；改历史面板交互 → `HistoryGallery.test.tsx`

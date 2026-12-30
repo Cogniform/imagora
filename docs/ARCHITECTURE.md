@@ -47,7 +47,7 @@ Imagora 是本地单机工具，运行时分三层，方向单一：
 | `core/` | 后端核心逻辑（见 2.2），全部无 HTTP 依赖的纯业务模块；**双件**：规则层 core/AGENTS.md + 文件索引 core/README.md |
 | `frontend/` | React SPA（见 2.3）；**双件**：frontend/AGENTS.md（规则）+ frontend/README.md（索引） |
 | `scripts/` | 独立运维脚本：`migrate.py`（存储一步到最新，默认只报告、`--apply` 才落盘备份校验）；**双件**：scripts/AGENTS.md + scripts/README.md |
-| `tests/` | 后端 pytest（535 用例）+ 前端 vitest（1108 用例），全部不调上游；**双件**：tests/AGENTS.md + tests/README.md（逐文件覆盖） |
+| `tests/` | 后端 pytest（572 用例）+ 前端 vitest（1108 用例），全部不调上游；**双件**：tests/AGENTS.md + tests/README.md（逐文件覆盖） |
 | `docs/` | 设计圣经 `ARCHITECTURE.md`（本文档）+ `prompt-import-format.md` / `ecom-prompt-import-format.md`（格式规范）；**双件**：docs/AGENTS.md + docs/README.md |
 | `assets/` | **文档配图**（只服务 markdown 渲染，不是应用资源）：`screenshots/` 放 README「界面一览」的界面截图；**双件**：assets/AGENTS.md + assets/README.md |
 | `_ui-audit/` | 开发期 UI 审计图（本机产物，git 忽略）：由 [scripts/capture.py](../scripts/capture.py) 生成，与门面配图 `assets/screenshots/` 不是一回事 |
@@ -138,14 +138,15 @@ Imagora 是本地单机工具，运行时分三层，方向单一：
 
 参考图路径白名单：`/api/generate` 的 `ref_paths` 只接受 `output/.refs/` 与 `output/.assets/` 两个目录内的路径（逐根 commonpath 校验，跨盘 root 单独捕获不误伤），防路径穿越；与 `images` multipart 互斥、`ref_paths` 优先——图生图不二次上传大图。
 
-**写配置接口的三层防护**（`core/config_guard.py`）：写配置等于改磁盘上的密钥与接口地址，能力等同于改服务器凭据，因此 `/api/config` 前缀单独设防。
+**图片读取与上传边界**：`/api/image` 只放行白名单位图扩展名（png/jpg/jpeg/webp/gif/bmp）+ `realpath` 落在允许根（`output/`、`.assets`、`.refs`、显式/上次输出目录、**账本里真实存在且通过魔数校验的 output 所在目录（缓存键含账本与该 output 的 stat）**、**生成落盘成功后才登记的本进程任务输出目录**）内 + 文件头魔数校验（BMP 校验 bfSize/保留字段/像素偏移/DIB 头，不只 `BM` 前缀）；`..` 穿越与指向根外的符号链接由 `realpath` 拦截；响应只发 `image/*` + `X-Content-Type-Options: nosniff`，不允许 svg/html/json/文本。上传接口（`/api/upload-ref`、`/api/canvas/upload`、`/api/generate` 的 multipart `images`）采用**两阶段**：先全部校验并暂存系统临时文件（扩展名 + 魔数 + 50MB/张上限，任一失败清理暂存且不写最终目录/不登记/不提交），全部通过后再落 `.refs` / `register_asset` / `submit`（generate 注册/提交异常兜底清理 temp_bases），并按魔数规范化落盘后缀。
 
-- 服务只监听 `127.0.0.1`（`main.py` 的 `uvicorn.run(host="127.0.0.1")`），但「只监听本机」挡不住浏览器里别的网页对本机发请求（CSRF），故再加两层。
-- 三层按**早失败、成本递增**排列：① 本机绑定（`request.client.host`）→ ② Origin 白名单 → ③ 进程内随机令牌。失败一律 403 + `error` 码，不带任何配置内容。
-- **GET 不校验令牌**（页面首屏要能加载），令牌只保护「写」这个不可逆动作。
-- 令牌经 `GET /api/config` 的响应头下发，前端存**内存**（不写 localStorage）。**不落盘**：落盘等于把钥匙挂在门上；进程内随机则重启即失效。
-- 跨站页面为什么拿不到令牌：同源策略禁止跨源读取响应头内容——它能发 POST，但读不到 `GET /api/config` 的响应头。
-- profile 名做字符白名单校验后拼 `.env` 路径，挡路径穿越。
+**浏览器访问信任边界**（`core/config_guard.py`）：服务只监听 `127.0.0.1`（`main.py` 的 `uvicorn.run(host="127.0.0.1")`），但「只监听本机」挡不住浏览器里别的网页对本机发请求（CSRF），也挡不住 DNS rebinding。
+
+- **全部 `/api/*` 校验 Host**：只接受回环主机名（`127.0.0.1` / `localhost` / `[::1]`，pytest 下额外放行 `testserver`）；伪造 Host 一律 403 `forbidden_host`。
+- **非安全方法（POST/PUT/PATCH/DELETE）校验 Origin + Sec-Fetch-Site**：存在 Origin 必须是本机同源（主机名白名单 + 协议 + 端口与 Host 一致，`urlsplit` 解析，不接受畸形串），并拒 `Sec-Fetch-Site: cross-site`；失败 403 `forbidden_origin`。覆盖 `/api/generate`、上传、预算、画布等全部写路由。
+- **`/api/config` 的写操作（非安全方法，含 `DELETE /api/config/providers/{name}`）再叠加进程内随机令牌**：本机绑定（`request.client.host`）→ Origin/Fetch Metadata → 令牌；失败 403，不带任何配置内容。GET 只校验 Host/本机绑定、不校验令牌（页面首屏要能加载）。
+- 令牌经 `GET /api/config` 的响应头下发，前端存**内存**（不写 localStorage）。**不落盘**：落盘等于把钥匙挂在门上；进程内随机则重启即失效。跨站页面拿不到令牌：同源策略禁止跨源读取响应头内容。
+- profile 名做字符白名单校验后拼 `.env` 路径，挡路径穿越；写入 `.env` 的键/值拒绝 `\r`/`\n`/`\0`（防换行注入额外环境变量行），server 层 400 + `core/config_write.update_env_text` 兜底 `ValueError`。
 - **作用域**：这套防护是为「单人本机工具」设计的。若要支持远程访问，安全层必须重新设计（TLS + 真实认证 + 速率限制），不能直接沿用。
 
 ### 4.4 配置加载层
@@ -379,7 +380,7 @@ React Flow v12（`@xyflow/react`）受控模式：`nodes` / `edges` 状态由 `C
 | GET | `/api/budget` | 无 | { dailyLimit, singleRunLimit, spentToday, remaining }（本机预算，`output/.budget.json`，0 = 不限；git 忽略，不进公开仓库） |
 | POST | `/api/budget` | { dailyLimit, singleRunLimit } | { ok, dailyLimit, singleRunLimit }（清洗后原子落盘；负数按 0） |
 | POST | `/api/budget/check` | { items[{size}] } 或 { count, size } | { allowed, over, reason, estimate, spentToday, remaining, settings }（**无副作用预检**，前端据此决定是否弹超预算确认） |
-| GET | `/api/image` | ?path= | 图片文件（FileResponse） |
+| GET | `/api/image` | ?path= | 允许目录内的真实位图（位图扩展名 + realpath 根白名单 + 魔数校验；仅 `image/*` + `nosniff`；文本/.env/config.json/svg/html 拒绝） |
 | POST | `/api/clipboard/image` | { path } | { ok }（**把图片写进系统剪贴板**：Win32 `SetClipboardData(CF_DIB)`，同步——**返回即别的程序已能粘到**；文件不存在 → 404，写不了（非 Windows / 被别的程序占着）→ 503，前端据此静默退回浏览器 `navigator.clipboard`。为什么不让页面自己写见 9.4 第 14 条） |
 | POST | `/api/canvas/upload` | multipart：images | { images[ entry ] }（复制进 `.assets/` 并登记，同内容去重） |
 | POST | `/api/canvas/import` | { paths } | { imported, skipped[{path,reason}] }（目录递归，路径须在 output 根内） |
@@ -556,7 +557,7 @@ React Flow v12（`@xyflow/react`）受控模式：`nodes` / `edges` 状态由 `C
 
 ### 10.1 单元测试
 
-- 后端 pytest：**535 用例**（Windows 含 5 个专属测试，CI 必须 `windows-latest`；默认 tmp 路径的 WinError 5 历史坑已随目录重建恢复，见 AGENTS「活跃坑」）
+- 后端 pytest：**572 用例**（Windows 含 5 个专属测试，CI 必须 `windows-latest`；默认 tmp 路径的 WinError 5 历史坑已随目录重建恢复，见 AGENTS「活跃坑」）
 - 前端 vitest：**1108 用例**；`tsc --noEmit` + `vite build` 成功；`npm run lint` / `uv run ruff check .` 均零告警
 - 文档完整性：`python scripts/check_docs.py`（相对链接可解析 + AGENTS/tests-README/ARCHITECTURE/frontend-README 的测试计数与源码一致；改任何文档后必跑，见 [scripts/README.md](../scripts/README.md)）
 - **逐文件用例 / 覆盖范围 / 变更影响路由（完整表）见 [tests/README.md](../tests/README.md) 文件索引**

@@ -84,6 +84,15 @@ def update_env_text(text: str, updates: dict[str, str]) -> str:
     """
     if not updates:
         return text
+    # 环境变量是逐行文本：值里夹带换行 / NUL 会凭空多写出一行（如覆盖
+    # ACTIVE_PROFILE、注入别的键），这里拒收，由调用方转成 400。
+    for key, value in updates.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TypeError("环境变量键值必须是字符串")
+        if not key or any(ch in key for ch in ("\r", "\n", "\0", "=")):
+            raise ValueError("环境变量名非法")
+        if any(ch in value for ch in ("\r", "\n", "\0")):
+            raise ValueError("环境变量值不能包含换行或 NUL 字符")
 
     newline = _detect_newline(text)
     lines = text.split(newline) if text else []

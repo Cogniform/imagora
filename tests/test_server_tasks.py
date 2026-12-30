@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server
 from core.tasks import GenerationTask, TaskManager
 from server import cancel_task, generate, task_status
+from tests.image_bytes import PNG_1X1, png_bytes
 
 
 def wait_terminal(task_id, timeout=5):
@@ -49,10 +50,10 @@ def wait_gone(path, timeout=2):
     assert not path.exists(), f"file not cleaned: {path}"
 
 
-def _make_upload(name: str, content: bytes = b"fake-png") -> UploadFile:
+def _make_upload(name: str, content: bytes | None = None) -> UploadFile:
     return UploadFile(
         filename=name,
-        file=BytesIO(content),
+        file=BytesIO(PNG_1X1 if content is None else content),
         headers=Headers({"content-type": "image/png"}),
     )
 
@@ -122,7 +123,7 @@ def test_generate_multipart_temp_refs_registered_in_ledger(
     ledger: dict = {}
     monkeypatch.setattr("server.log_generation", lambda **kw: ledger.update(kw))
 
-    upload = _make_upload("ref.png", b"fake-ref-bytes")
+    upload = _make_upload("ref.png", png_bytes(b"fake-ref-bytes"))
     try:
         submitted = generate(
             prompt="with ref",
@@ -172,7 +173,7 @@ def test_refs_registered_at_submit_survive_source_loss(no_api, monkeypatch, asse
     ledger: dict = {}
     monkeypatch.setattr("server.log_generation", lambda **kw: ledger.update(kw))
 
-    upload = _make_upload("ref.png", b"fake-ref-bytes")
+    upload = _make_upload("ref.png", png_bytes(b"fake-ref-bytes"))
     try:
         submitted = generate(
             prompt="with ref",
@@ -222,7 +223,7 @@ def test_generate_multipart_temp_cleaned(no_api, monkeypatch):
         return tmp
 
     monkeypatch.setattr("server.tempfile.NamedTemporaryFile", fake_named_tempfile)
-    upload = _make_upload("ref.png", b"fake-ref-bytes")
+    upload = _make_upload("ref.png", png_bytes(b"fake-ref-bytes"))
     try:
         submitted = generate(
             prompt="with ref",

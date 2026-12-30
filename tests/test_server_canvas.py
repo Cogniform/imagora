@@ -28,6 +28,7 @@ from server import (
     canvas_workflow_load,
     canvas_workflow_save,
 )
+from tests.image_bytes import PNG_1X1, png_bytes
 
 
 @pytest.fixture
@@ -36,10 +37,10 @@ def canvas_env(asset_iso):
     return asset_iso
 
 
-def _make_upload(name: str, content: bytes = b"fake-canvas-png") -> UploadFile:
+def _make_upload(name: str, content: bytes | None = None) -> UploadFile:
     return UploadFile(
         filename=name,
-        file=BytesIO(content),
+        file=BytesIO(PNG_1X1 if content is None else content),
         headers=Headers({"content-type": "image/png"}),
     )
 
@@ -234,9 +235,9 @@ def test_generate_ref_paths_accepts_canvas_dir(canvas_env, monkeypatch):
     from server import generate
 
     # 登记一个真实画布文件
-    img = canvas_upload(images=[_make_upload("ref.png", b"canvas-ref-content")])[
-        "images"
-    ][0]
+    img = canvas_upload(
+        images=[_make_upload("ref.png", png_bytes(b"canvas-ref-content"))]
+    )["images"][0]
 
     # 挡掉真实 API 与日志：generate_image 伪成功（创建 dest 文件）、log_generation 空
     # 注意：server 导入时已绑定名字，必须 monkeypatch server 命名空间

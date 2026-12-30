@@ -128,6 +128,17 @@ def test_add_rejects_bad_url(env):
     assert exc.value.status_code == 400
 
 
+def test_add_rejects_api_key_with_newline_and_writes_nothing(env):
+    """密钥值夹带换行会往 .env 注入额外行：必须在写 provider 文件之前拒绝。"""
+    before = (env / ".env").read_text(encoding="utf-8")
+    with pytest.raises(HTTPException) as exc:
+        add_config_provider(_payload(apiKey="sk-acme\nACTIVE_PROFILE=evil"))
+    assert exc.value.status_code == 400
+    assert exc.value.detail["error"] == "invalid_value"
+    assert not (env / "providers.local.json").exists()
+    assert (env / ".env").read_text(encoding="utf-8") == before
+
+
 def test_add_rejects_duplicate(env):
     add_config_provider(_payload())
     with pytest.raises(HTTPException) as exc:

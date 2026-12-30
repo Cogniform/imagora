@@ -72,31 +72,27 @@
 
 ## 2. 三层防护的执行顺序
 
+> 2026-12-30 更新：信任边界已从「仅 `/api/config` 的 POST」扩展到全部 `/api/*`。
+> - 所有 `/api/*` 先过 `guard_api_request()`：校验 `Host` 只认回环主机名（挡 DNS rebinding），非安全方法（POST/PUT/PATCH/DELETE）校验 Origin 必须本机同源并拒 `Sec-Fetch-Site: cross-site`。
+> - `/api/config` 前缀的非安全方法（含 `DELETE /api/config/providers/{name}`）再过 `guard_config_write()`：本机绑定 → Origin/Fetch Metadata → 令牌。历史实现只对 `POST` 校验，导致 DELETE 绕过 Origin/令牌，已修。
+> - 上传/生成等其它写接口只要求 Host + Origin/Fetch Metadata（不要求配置令牌）；`/api/image` 另有扩展名 + realpath 根白名单 + 魔数 + `nosniff` 边界，见 [ARCHITECTURE.md](ARCHITECTURE.md) 4.3。
+
 顺序固定为 **早失败、低成本先查**：
 
 ```python
-@app.middleware("http")
-async def guard(request, call_next):
-    # ① 本机绑定：最便宜，先查
-    if not is_loopback(request.client):
-        return JSONResponse(403, {"error": "forbidden_host"})
-
-    # ② 只对写操作做②③；GET 一律放行（页面要能加载）
-    if request.method == "POST" and request.url.path.startswith("/api/config"):
-        # ② Origin 白名单：挡 CSRF（跨站页面发来的请求 Origin 是恶意站）
-        if not origin_allowed(request):
-            return JSONResponse(403, {"error": "forbidden_origin"})
-
-        # ③ 内存令牌：证明调用者是本进程给过令牌的同源页面
-        if request.headers.get("X-Config-Token") != CONFIG_TOKEN:
-            return JSONResponse(403, {"error": "forbidden_token"})
-    return await call_next(request)
+# ConfigGuardMiddleware.dispatch（实际实现见 server.py + core/config_guard.py）
+# ① 全部 /api/*：Host 白名单（挡 DNS rebinding）+ 非安全方法 Origin / Sec-Fetch-Site
+denied = guard_api_request(request)
+# ② /api/config 非安全方法（POST/PUT/PATCH/DELETE）：本机绑定 → Origin → 令牌
+if request.url.path.startswith("/api/config"):
+    denied = denied or guard_config_write(request)
 ```
 
 | 层 | 失败返回 | 为什么排这个位置 |
 |---|---|---|
 | ① 本机绑定 | 403 `forbidden_host` | 最便宜，且失败信息最不该外泄 |
-| ② Origin | 403 `forbidden_origin` | 挡的是"你开着工作台时访问恶意网页" |
+| ① Host（全部 /api/*） | 403 `forbidden_host` | 挡 DNS rebinding；只认 `127.0.0.1` / `localhost` / `[::1]`（pytest 放行 `testserver`） |
+| ② Origin + Sec-Fetch-Site（全部非安全方法） | 403 `forbidden_origin` | 挡的是"你开着工作台时访问恶意网页"；Origin 必须本机同源（主机+端口一致），`cross-site` 直接拒 |
 | ③ 令牌 | 403 `forbidden_token` | 最强的证明，放最后 |
 
 **为什么令牌在最后**：前两层是粗筛（几乎零成本），令牌是精确校验。顺序反过来会让每个请求都做一次 token 比较。
@@ -154,8 +150,10 @@ def apply_env_changes(path, changes, expected_mtime):
 | 目标 | 断言 |
 |---|---|
 | 非本机来源 | 403 `forbidden_host` |
-| 恶意 Origin | 403 `forbidden_origin` |
+| 恶意 Origin（任意非安全方法，含 DELETE） | 403 `forbidden_origin` |
+| 伪造 Host 的任意 `/api/*` | 403 `forbidden_host` |
 | 缺令牌 / 错令牌 | 403 `forbidden_token` |
+| 写入值含 `\r`/`\n`/`\0` | 400 `invalid_value`，`.env` 不变 |
 | 正常路径 | 200，且 `.env` 内容确实更新、注释保留 |
 | 空值键 | 不写入，且不出现在 `written` 里 |
 | mtime 不匹配 | 409 `stale_file`，且**磁盘文件未被改动** |
